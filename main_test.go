@@ -205,24 +205,29 @@ func TestFastSSEIdleAndFrequentData(t *testing.T) {
 		}), 100*time.Millisecond, 15*time.Millisecond, defaultMaxBody)
 		resp := request(t, http.DefaultClient, http.MethodPost, p.URL+"/v1/responses", "application/json", `{"stream":true}`)
 		body := readAll(t, resp)
-		if resp.StatusCode != 200 || !strings.Contains(body, "data: first\n\n") || !strings.Contains(body, `response.in_progress`) || !strings.Contains(body, "data: last\n\n") {
+		middle := strings.TrimSuffix(strings.TrimPrefix(body, "data: first\n\n"), "data: last\n\n")
+		if resp.StatusCode != 200 || !strings.HasPrefix(body, "data: first\n\n") || !strings.HasSuffix(body, "data: last\n\n") || middle == "" || strings.ReplaceAll(middle, ": keepalive\n\n", "") != "" {
 			t.Fatalf("unexpected stream: %q", body)
 		}
 	})
 
 	t.Run("frequent data suppresses heartbeat", func(t *testing.T) {
-		p, _ := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			for i := range 5 {
-				fmt.Fprintf(w, "data: %d\n\n", i)
-				w.(http.Flusher).Flush()
-				time.Sleep(5 * time.Millisecond)
-			}
-		}), 100*time.Millisecond, 20*time.Millisecond, defaultMaxBody)
-		resp := request(t, http.DefaultClient, http.MethodPost, p.URL+"/v1/chat/completions", "application/json", `{"stream":true}`)
-		body := readAll(t, resp)
-		if strings.Contains(body, ": keepalive") {
-			t.Fatalf("heartbeat emitted during active stream: %q", body)
+		for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+			t.Run(path, func(t *testing.T) {
+				p, _ := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for i := range 5 {
+						fmt.Fprintf(w, "data: %d\n\n", i)
+						w.(http.Flusher).Flush()
+						time.Sleep(5 * time.Millisecond)
+					}
+				}), 100*time.Millisecond, 20*time.Millisecond, defaultMaxBody)
+				resp := request(t, http.DefaultClient, http.MethodPost, p.URL+path, "application/json", `{"stream":true}`)
+				body := readAll(t, resp)
+				if body != "data: 0\n\ndata: 1\n\ndata: 2\n\ndata: 3\n\ndata: 4\n\n" {
+					t.Fatalf("heartbeat emitted during active stream: %q", body)
+				}
+			})
 		}
 	})
 }
@@ -246,7 +251,7 @@ func TestImmediateHeadersDelayedFirstBodyStartsNearThreshold(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	resp.Body.Close()
-	if !strings.Contains(first, "response.in_progress") || elapsed < wait/2 || elapsed > 70*time.Millisecond {
+	if first != ": keepalive\n" || elapsed < wait/2 || elapsed > 70*time.Millisecond {
 		t.Fatalf("first=%q elapsed=%s", first, elapsed)
 	}
 }
@@ -256,9 +261,9 @@ func TestSlowStartupAllShapes(t *testing.T) {
 		path string
 		want string
 	}{
-		{"/v1/responses", `data: {"type":"response.in_progress"}`},
-		{"/responses", `data: {"type":"response.in_progress"}`},
-		{"/backend-api/codex/responses", `data: {"type":"response.in_progress"}`},
+		{"/v1/responses", `: keepalive`},
+		{"/responses", `: keepalive`},
+		{"/backend-api/codex/responses", `: keepalive`},
 		{"/v1/chat/completions", `: keepalive`},
 		{"/v1/messages", "event: ping\ndata: {\"type\":\"ping\"}"},
 		{"/antigravity/v1/messages", "event: ping\ndata: {\"type\":\"ping\"}"},
@@ -272,8 +277,110 @@ func TestSlowStartupAllShapes(t *testing.T) {
 			}), 10*time.Millisecond, time.Second, defaultMaxBody)
 			resp := request(t, http.DefaultClient, http.MethodPost, p.URL+tc.path, "application/json", `{"stream":true}`)
 			body := readAll(t, resp)
-			if resp.StatusCode != 200 || !strings.Contains(body, tc.want) || !strings.Contains(body, "data: real") {
+			if resp.StatusCode != 200 || body != tc.want+"\n\ndata: real\n\n" {
 				t.Fatalf("status=%d body=%q", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+// readFrame returns one complete SSE frame including its blank-line terminator.
+func readFrame(t *testing.T, r *bufio.Reader) string {
+	t.Helper()
+	var frame strings.Builder
+	for {
+		line, err := r.ReadString('\n')
+		frame.WriteString(line)
+		if err != nil {
+			t.Fatalf("frame=%q err=%v", frame.String(), err)
+		}
+		if line == "\n" {
+			return frame.String()
+		}
+	}
+}
+
+// Responses heartbeats are transport-only SSE comments: flushed promptly at
+// the startup threshold and on each idle interval, never a fabricated
+// Responses business event, and never altering the real events' bytes/order.
+func TestResponsesHeartbeatsAreComments(t *testing.T) {
+	const (
+		heartbeat = ": keepalive\n\n"
+		created   = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n"
+		completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n"
+		wait      = 25 * time.Millisecond
+	)
+	for _, path := range []string{"/v1/responses", "/responses", "/backend-api/codex/responses"} {
+		for _, headersFirst := range []bool{false, true} {
+			name := path + " delayed headers"
+			if headersFirst {
+				name = path + " immediate headers delayed first body"
+			}
+			t.Run(name, func(t *testing.T) {
+				release := make(chan struct{})
+				p, _ := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					// Consuming the body lets the server notice cancellation while silent.
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					if headersFirst {
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+					}
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					_, _ = io.WriteString(w, created+completed)
+				}), wait, time.Second, defaultMaxBody)
+				start := time.Now()
+				resp := request(t, http.DefaultClient, http.MethodPost, p.URL+path, "application/json", `{"stream":true}`)
+				defer resp.Body.Close()
+				reader := bufio.NewReader(resp.Body)
+				first := readFrame(t, reader)
+				elapsed := time.Since(start)
+				if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" || first != heartbeat || elapsed < wait/2 || elapsed > wait+200*time.Millisecond {
+					t.Fatalf("status=%d first=%q want %q elapsed=%s", resp.StatusCode, first, heartbeat, elapsed)
+				}
+				close(release)
+				rest, err := io.ReadAll(reader)
+				if err != nil || string(rest) != created+completed {
+					t.Fatalf("rest=%q err=%v", rest, err)
+				}
+			})
+		}
+		t.Run(path+" post-creation idle", func(t *testing.T) {
+			release := make(chan struct{})
+			p, _ := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, created)
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				_, _ = io.WriteString(w, completed)
+			}), time.Second, 10*time.Millisecond, defaultMaxBody)
+			resp := request(t, http.DefaultClient, http.MethodPost, p.URL+path, "application/json", `{"stream":true}`)
+			defer resp.Body.Close()
+			reader := bufio.NewReader(resp.Body)
+			if got := readFrame(t, reader); got != created {
+				t.Fatalf("first frame=%q want %q", got, created)
+			}
+			for range 3 {
+				if got := readFrame(t, reader); got != heartbeat {
+					t.Fatalf("idle frame=%q want %q", got, heartbeat)
+				}
+			}
+			close(release)
+			rest, err := io.ReadAll(reader)
+			tail := string(rest)
+			for strings.HasPrefix(tail, heartbeat) {
+				tail = strings.TrimPrefix(tail, heartbeat)
+			}
+			if err != nil || tail != completed {
+				t.Fatalf("rest=%q err=%v", rest, err)
 			}
 		})
 	}
@@ -412,7 +519,7 @@ func TestLateClientErrorBodyKeepsHeartbeatsAndCancels(t *testing.T) {
 	for count := 0; count < 3; {
 		select {
 		case frame, ok := <-frames:
-			if !ok || frame != `data: {"type":"response.in_progress"}` {
+			if !ok || frame != ": keepalive" {
 				t.Fatalf("unexpected frame while error body stalled: %q", frame)
 			}
 			count++
@@ -539,7 +646,7 @@ func TestTerminalEventsSuppressSyntheticFrames(t *testing.T) {
 		parts     []string
 		synthetic string
 	}{
-		{"responses", "/v1/responses", []string{"data: {\"type\":\"response.comp", "leted\"}\n\n", "data: trailing\n\n"}, "response.in_progress"},
+		{"responses", "/v1/responses", []string{"data: {\"type\":\"response.comp", "leted\"}\n\n", "data: trailing\n\n"}, ": keepalive"},
 		{"chat", "/v1/chat/completions", []string{"data: [DO", "NE]\n\n", "data: trailing\n\n"}, ": keepalive"},
 		{"messages", "/v1/messages", []string{"event: message_", "stop\ndata: {\"type\":\"message_stop\"}\n\n", "data: trailing\n\n"}, "event: ping"},
 	}
@@ -622,7 +729,7 @@ func TestExactSyntheticFrames(t *testing.T) {
 		kind streamKind
 		want string
 	}{
-		{streamResponses, "data: {\"type\":\"response.in_progress\"}\n\n"},
+		{streamResponses, ": keepalive\n\n"},
 		{streamChat, ": keepalive\n\n"},
 		{streamMessages, "event: ping\ndata: {\"type\":\"ping\"}\n\n"},
 	}
@@ -710,6 +817,27 @@ func TestEOFAndCancellationStop(t *testing.T) {
 		case <-cancelled:
 		case <-time.After(time.Second):
 			t.Fatal("upstream context not cancelled")
+		}
+	})
+
+	t.Run("cancel during post-creation idle closes upstream", func(t *testing.T) {
+		cancelled := make(chan struct{})
+		p, _ := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\"}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			close(cancelled)
+		}), time.Second, 5*time.Millisecond, defaultMaxBody)
+		resp := request(t, http.DefaultClient, http.MethodPost, p.URL+"/v1/responses", "application/json", `{"stream":true}`)
+		reader := bufio.NewReader(resp.Body)
+		readFrame(t, reader) // real creation
+		readFrame(t, reader) // idle heartbeat
+		resp.Body.Close()
+		select {
+		case <-cancelled:
+		case <-time.After(time.Second):
+			t.Fatal("upstream context not cancelled during idle")
 		}
 	})
 }
@@ -917,7 +1045,7 @@ func TestKeepaliveExceptionClassificationIsExact(t *testing.T) {
 		}), 5*time.Millisecond, time.Second, defaultMaxBody)
 		resp := request(t, http.DefaultClient, http.MethodPost, p.URL+"/v1/responses", "application/json", `{"stream":true}`)
 		body := readAll(t, resp)
-		if resp.StatusCode != 200 || !strings.Contains(body, `data: {"type":"response.in_progress"}`) || !strings.Contains(body, "data: real") {
+		if resp.StatusCode != 200 || body != ": keepalive\n\ndata: real\n\n" {
 			t.Fatalf("status=%d body=%q", resp.StatusCode, body)
 		}
 	})
