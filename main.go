@@ -373,7 +373,7 @@ func (p *proxy) inspect(r *http.Request) (streamKind, []byte, inspectMode) {
 	}
 	if envelope.Stream != nil && *envelope.Stream {
 		// Background responses carry the standard resume contract: an early
-		// 200 or a synthetic response.in_progress would consume the client's
+		// 200 or a synthetic heartbeat frame would consume the client's
 		// cursor before the real task exists (design D7). Only an exact JSON
 		// boolean true opts in; other values keep foreground behavior.
 		if kind == streamResponses && string(bytes.TrimSpace(envelope.Background)) == "true" {
@@ -823,10 +823,9 @@ func writeFrame(w http.ResponseWriter, data []byte) bool {
 
 func keepaliveFrame(kind streamKind) []byte {
 	switch kind {
-	case streamResponses:
-		return []byte("data: {\"type\":\"response.in_progress\"}\n\n")
-	case streamChat:
+	case streamResponses, streamChat:
 		// SSE comment frame: protocol-level keepalive, invisible to data consumers
+		// (a Responses business event here would invent response state)
 		return []byte(": keepalive\n\n")
 	case streamMessages:
 		return []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")
