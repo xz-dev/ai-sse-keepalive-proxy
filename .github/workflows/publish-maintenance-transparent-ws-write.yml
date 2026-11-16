@@ -2,7 +2,8 @@ name: publish-maintenance-transparent-ws-write
 
 # One-shot publication of the transparent WS-write maintenance slice.
 # Triggers only on the owned maintenance branch; no tag, release, PR or
-# default-branch publication path. The existing ci.yml is untouched.
+# default-branch publication path. ci.yml keeps its own triggers and only
+# gains the test-only SDK regression run here too.
 
 on:
   push:
@@ -48,8 +49,12 @@ jobs:
             backpressure_test.go \
             controlled_backpressure_test.go \
             main.go \
+            main_test.go \
+            test/sdk/requirements.txt \
+            test/sdk/test_responses_keepalive.py \
             websocket.go \
             websocket_test.go \
+            .github/workflows/ci.yml \
             .github/workflows/publish-maintenance-transparent-ws-write.yml \
             ops/scripts/ci/immutable-tag-guard.sh \
             ops/scripts/ci/test-immutable-tag-guard.sh | sort)
@@ -67,6 +72,14 @@ jobs:
         run: go test -race ./... -count=1
       - name: Immutable-tag guard unit tests
         run: bash ops/scripts/ci/test-immutable-tag-guard.sh
+      - name: Set up Python for the test-only SDK regression
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install pinned SDK regression dependencies
+        run: python -m pip install -r test/sdk/requirements.txt
+      - name: Responses heartbeat real-SDK regression
+        run: python -B -m unittest discover -s test/sdk -v
 
   image:
     name: Build and publish linux/amd64 image
