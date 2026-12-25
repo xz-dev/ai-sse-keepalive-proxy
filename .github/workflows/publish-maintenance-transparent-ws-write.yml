@@ -45,14 +45,23 @@ jobs:
           fi
           changed=$(git diff --name-only "${base_for_diff}"..HEAD | sort)
           expected=$(printf '%s\n' \
+            Dockerfile \
             README.md \
             backpressure_test.go \
+            compression.go \
+            early_response_test.go \
+            go.mod \
+            go.sum \
+            jsonscan.go \
+            jsonscan_test.go \
             controlled_backpressure_test.go \
             main.go \
             main_test.go \
             test/sdk/requirements.txt \
             test/sdk/test_responses_keepalive.py \
             websocket.go \
+            websocket_interrupted_test.go \
+            websocket_keepalive_test.go \
             websocket_test.go \
             .github/workflows/ci.yml \
             .github/workflows/publish-maintenance-transparent-ws-write.yml \
