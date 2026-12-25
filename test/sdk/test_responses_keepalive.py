@@ -65,10 +65,15 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         time.sleep(self.server.startup_delay)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        if self.server.truncate:
+            self.send_header("Content-Length", str(len(self.server.created) + 1))
         self.end_headers()
-        self.wfile.write(CREATED)
+        created = self.server.created
+        split = self.server.split_at
+        self.wfile.write(created[:split])
         time.sleep(self.server.idle_delay)
-        self.wfile.write(REST)
+        if not self.server.truncate:
+            self.wfile.write(created[split:] + REST)
 
     def log_message(self, *args):
         pass
@@ -120,6 +125,9 @@ class ResponsesKeepaliveSDKTest(unittest.TestCase):
     def setUp(self):
         self.upstream.startup_delay = 0.0
         self.upstream.idle_delay = 0.0
+        self.upstream.created = CREATED
+        self.upstream.truncate = False
+        self.upstream.split_at = len(CREATED)
         self.upstream.paths = []
 
     def raw(self):
@@ -151,6 +159,44 @@ class ResponsesKeepaliveSDKTest(unittest.TestCase):
         for base_path, upstream_path in [("/v1", "/v1/responses"), ("", "/responses"), ("/backend-api/codex", "/backend-api/codex/responses")]:
             with self.subTest(upstream_path):
                 self.assert_sdk_completes(base_path, upstream_path)
+
+    def test_startup_comment_before_bom_and_data_only_creation(self):
+        data = CREATED.split(b"\n", 1)[1]
+        self.upstream.created = b"\xef\xbb\xbf" + data
+        self.assertEqual(self.raw(), self.upstream.created + REST)
+        self.upstream.startup_delay = 2.5 * HEADER_WAIT
+        self.upstream.split_at = 2
+        self.upstream.idle_delay = 0.5 * IDLE_INTERVAL
+        raw = self.raw()
+        self.assertTrue(raw.startswith(b": keepalive\n\n") and raw.endswith(data + REST))
+        self.assertNotIn(b"\xef\xbb\xbf", raw)
+        self.assert_sdk_completes("/v1", "/v1/responses")
+
+    def test_idle_inside_creation_json(self):
+        self.upstream.split_at = CREATED.index(b'"response.created"')
+        self.upstream.idle_delay = 2.5 * IDLE_INTERVAL
+        self.assert_sdk_completes("/v1", "/v1/responses")
+
+    def test_read_failure_after_comment(self):
+        async def consume():
+            async with AsyncOpenAI(base_url=self.url + "/v1", api_key="test-key", max_retries=0, timeout=10) as client:
+                stream = await client.responses.create(model="test-model", input="ping", stream=True)
+                return [event.type async for event in stream]
+
+        self.upstream.truncate = True
+        cases = [
+            (b": checkpoint", 0, 1.5 * IDLE_INTERVAL),
+            (b"event: response.completed\n: checkpoint", 0, 1.5 * IDLE_INTERVAL),
+            (b"data:\n: checkpoint\n", 1.5 * HEADER_WAIT, 0),
+        ]
+        for suffix, startup_delay, idle_delay in cases:
+            with self.subTest(suffix):
+                self.upstream.startup_delay = startup_delay
+                self.upstream.idle_delay = idle_delay
+                self.upstream.created = CREATED + suffix
+                self.upstream.split_at = len(self.upstream.created)
+                self.assertEqual(asyncio.run(consume()), ["response.created", "error"])
+        self.assertEqual(self.upstream.paths, ["/v1/responses"] * len(cases))
 
     def test_post_creation_idle_then_completion(self):
         self.upstream.idle_delay = 3.5 * IDLE_INTERVAL

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +17,16 @@ import (
 	"github.com/coder/websocket"
 )
 
-const wsCopyBufferSize = 32 << 10
+const (
+	wsCopyBufferSize = 32 << 10
+	// Only the top-level type envelope is inspected. The cap is metadata memory,
+	// not a message-size limit; a large create with leading type still classifies.
+	wsTypeInspectCap = 4 << 10
+
+	defaultWSResponsesKeepaliveInterval = 25 * time.Second
+)
+
+var wsResponsesKeepaliveBody = []byte(`{"type":"keepalive"}`)
 
 // wsRejection carries a preserved non-101 upstream handshake response so the
 // caller can forward the upstream's real status/headers/body to the client
@@ -42,7 +53,8 @@ const wsRejectionBodyCap = 64 << 10
 // the real status/headers/body; a 101 body passes through as the hijacked
 // stream the library expects.
 type wsDialTransport struct {
-	base http.RoundTripper
+	base     http.RoundTripper
+	upgraded io.Closer // one dial; force-close a stalled cancellation handshake
 }
 
 func (t *wsDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -51,6 +63,7 @@ func (t *wsDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
+		t.upgraded = resp.Body
 		return resp, nil
 	}
 	// Read the whole rejection body now — once we return an error the client
@@ -100,6 +113,9 @@ type wsSession struct {
 	id            uint64
 	client        *websocket.Conn
 	upstream      *websocket.Conn
+	upstreamWire  io.Closer
+	uploading     atomic.Bool
+	clientEnd     chan relayEnd
 	done          chan struct{}
 	closeOnce     sync.Once
 	pingAttempts  atomic.Int64
@@ -107,10 +123,253 @@ type wsSession struct {
 	pongMissed    atomic.Int64
 	appMsgs       atomic.Int64
 	appBytes      atomic.Int64
+	keepaliveMsgs atomic.Int64
 	lastDownWrite atomic.Int64 // unix nano of last successful client-bound write
+
+	// responsesTurn is nil unless the operator enabled the Responses heartbeat
+	// on one of the three exact Responses WS paths. downWriteMu serializes the
+	// relay's downstream application messages with synthetic whole messages.
+	responsesTurn *wsResponsesTurnTracker
+	downWriteMu   sync.Mutex
 }
 
 var wsSessionSeq atomic.Uint64
+
+// wsResponsesTurnTracker tracks at most one recognized Responses turn. It
+// stores times and a small state machine only — never payload, history, ids,
+// credentials, or a request queue. Once overlap or unclassifiable traffic makes
+// the active lifecycle ambiguous, injection stays off for that socket; relaying
+// is unaffected. Sequential turns on a clean socket remain eligible.
+type wsResponsesTurnTracker struct {
+	mu               sync.Mutex
+	active           bool
+	ambiguous        bool
+	cancelPending    bool
+	lastActivity     time.Time
+	lastDownstream   time.Time
+	lastTerminal     time.Time
+	lastBusyTerminal time.Time
+	changed          chan struct{}
+}
+
+func newWSResponsesTurnTracker() *wsResponsesTurnTracker {
+	return &wsResponsesTurnTracker{changed: make(chan struct{}, 1)}
+}
+
+func (t *wsResponsesTurnTracker) signalLocked() {
+	select {
+	case t.changed <- struct{}{}:
+	default:
+	}
+}
+
+func wsResponsesTerminalEvent(typ string) bool {
+	switch typ {
+	case "response.completed", "response.failed", "response.incomplete", "response.cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+// clientMessage runs only after the client message was forwarded upstream
+// successfully. started is when its first frame was accepted for relay.
+func (t *wsResponsesTurnTracker) clientMessage(messageType websocket.MessageType, typ string, typed bool, started, forwarded time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ambiguous {
+		return
+	}
+	if messageType != websocket.MessageText || !typed {
+		// Even an idle socket may now carry a create beyond the inspection cap.
+		t.active = false
+		t.ambiguous = true
+		t.signalLocked()
+		return
+	}
+	switch typ {
+	case "response.create":
+		if t.active || t.cancelPending || !t.lastBusyTerminal.Before(started) {
+			// Overlapping creates — including one pipelined before cancellation
+			// reaches a terminal boundary — are relayed but never receive synthetic
+			// events: without ids or a queue the proxy cannot prove which turn a
+			// later terminal ended.
+			t.active = false
+			t.ambiguous = true
+			t.signalLocked()
+			return
+		}
+		if !t.lastTerminal.Before(started) {
+			// A fast upstream may finish while a large create is still uploading.
+			// Do not resurrect that already-terminal turn at upload EOF.
+			return
+		}
+		t.active = true
+		t.lastActivity = forwarded
+		if !t.lastDownstream.Before(started) {
+			// If the first real event raced a large upload, silence is measured
+			// from that event rather than incorrectly restarting the idle clock.
+			t.lastActivity = t.lastDownstream
+		}
+		t.signalLocked()
+	case "response.cancel":
+		if t.active {
+			// Cancellation ends injection immediately. It becomes a safe boundary
+			// only when the upstream's terminal/error arrives; a create pipelined
+			// before then is ambiguous because a later terminal cannot be attributed.
+			t.active = false
+			t.cancelPending = true
+			t.signalLocked()
+		}
+	default:
+		if t.active {
+			t.active = false
+			t.ambiguous = true
+			t.signalLocked()
+		}
+	}
+}
+
+// Called with the downstream writer locked. A peer can start the next turn
+// before Close returns, but delivery-based silence starts only after it returns.
+func (t *wsResponsesTurnTracker) finishDownstream(kind websocket.MessageType, inspect *wsTypeInspector, flush func() error) error {
+	typ, typed := inspect.messageType()
+	terminal := kind == websocket.MessageText && typed && (typ == "error" || wsResponsesTerminalEvent(typ))
+	if terminal {
+		t.downstreamMessage(kind, typ, typed, time.Now())
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	if !terminal {
+		t.downstreamMessage(kind, typ, typed, time.Now())
+	}
+	return nil
+}
+
+func (t *wsResponsesTurnTracker) downstreamMessage(messageType websocket.MessageType, typ string, typed bool, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ambiguous {
+		return
+	}
+	if messageType == websocket.MessageText && typed && (typ == "error" || wsResponsesTerminalEvent(typ)) {
+		t.lastTerminal = at
+		if t.active || t.cancelPending {
+			t.lastBusyTerminal = at
+		}
+		t.cancelPending = false
+		if t.active {
+			t.active = false
+		}
+		t.signalLocked()
+		return
+	}
+	if messageType == websocket.MessageText && typed && strings.HasPrefix(typ, "response.") && typ != "response.create" && typ != "response.cancel" {
+		t.lastDownstream = at
+		if t.active {
+			t.lastActivity = at
+		}
+		t.signalLocked()
+		return
+	}
+	// This may be a terminal racing the first create's final fragment.
+	t.active = false
+	t.ambiguous = true
+	t.signalLocked()
+}
+
+func (t *wsResponsesTurnTracker) nextDelay(now time.Time, interval time.Duration) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.active {
+		return interval
+	}
+	delay := interval - now.Sub(t.lastActivity)
+	if delay < 0 {
+		return 0
+	}
+	return delay
+}
+
+func (t *wsResponsesTurnTracker) due(now time.Time, interval time.Duration) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active && !now.Before(t.lastActivity.Add(interval))
+}
+
+func (t *wsResponsesTurnTracker) sent(at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active {
+		t.lastActivity = at
+	}
+	t.signalLocked()
+}
+
+// wsTypeInspector keeps at most wsTypeInspectCap leading bytes from one text
+// message. The cap bounds metadata inspection only; the relay continues to
+// stream the rest of the message without copying it.
+type wsTypeInspector struct {
+	buf       []byte
+	truncated bool
+}
+
+func (i *wsTypeInspector) observe(p []byte) {
+	if i == nil || i.truncated {
+		return
+	}
+	n := min(cap(i.buf)-len(i.buf), len(p))
+	i.truncated = n < len(p)
+	i.buf = append(i.buf, p[:n]...)
+}
+
+func (i *wsTypeInspector) messageType() (string, bool) {
+	if i == nil {
+		return "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(i.buf))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return "", false
+	}
+	var typ string
+	for dec.More() {
+		tok, err = dec.Token()
+		if i.truncated && (err == io.ErrUnexpectedEOF || err == io.EOF) {
+			return typ, typ != ""
+		}
+		if err != nil {
+			return "", false
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return "", false
+		}
+		if key == "type" {
+			if typ != "" || dec.Decode(&typ) != nil || typ == "" {
+				return "", false
+			}
+			continue
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			if i.truncated && (err == io.ErrUnexpectedEOF || err == io.EOF) {
+				return typ, typ != ""
+			}
+			return "", false
+		}
+	}
+	end, err := dec.Token()
+	if i.truncated && err == io.EOF {
+		return typ, typ != ""
+	}
+	return typ, err == nil && end == json.Delim('}') && typ != "" && len(bytes.Trim(i.buf[dec.InputOffset():], " \t\r\n")) == 0
+}
 
 // serveWebSocket terminates one client↔proxy and one proxy↔upstream WebSocket,
 // relaying application messages in both directions and emitting downstream
@@ -155,8 +414,9 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	dialCtx, dialCancel := context.WithTimeout(r.Context(), p.cfg.wsHandshakeTimeout)
 	defer dialCancel()
+	dial := &wsDialTransport{base: p.wsTransport}
 	upConn, _, err := websocket.Dial(dialCtx, upstreamURL.String(), &websocket.DialOptions{
-		HTTPClient:      &http.Client{Transport: &wsDialTransport{base: p.wsTransport}},
+		HTTPClient:      &http.Client{Transport: dial},
 		HTTPHeader:      upHeader,
 		Host:            p.cfg.upstream.Host,
 		Subprotocols:    subprotocols,
@@ -201,11 +461,23 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	clientConn.SetReadLimit(-1)
 
+	var responsesTurn *wsResponsesTurnTracker
+	responsesKeepaliveInterval := defaultWSResponsesKeepaliveInterval
+	if p.cfg.wsResponsesKeepalive && isResponsesWSPath(r.URL.Path) {
+		if p.cfg.wsResponsesKeepaliveInterval > 0 {
+			responsesKeepaliveInterval = p.cfg.wsResponsesKeepaliveInterval
+		}
+		responsesTurn = newWSResponsesTurnTracker()
+	}
+
 	s := &wsSession{
-		id:       wsSessionSeq.Add(1),
-		client:   clientConn,
-		upstream: upConn,
-		done:     make(chan struct{}),
+		id:            wsSessionSeq.Add(1),
+		client:        clientConn,
+		upstream:      upConn,
+		upstreamWire:  dial.upgraded,
+		clientEnd:     make(chan relayEnd, 1),
+		done:          make(chan struct{}),
+		responsesTurn: responsesTurn,
 	}
 	s.lastDownWrite.Store(time.Now().UnixNano())
 	p.registerWS(s)
@@ -214,25 +486,38 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.terminate()
 		p.unregisterWS(s)
-		log.Printf("ws close id=%d duration=%s msgs=%d bytes=%d pings=%d pongs=%d missed=%d",
+		log.Printf("ws close id=%d duration=%s msgs=%d bytes=%d keepalives=%d pings=%d pongs=%d missed=%d",
 			s.id, time.Since(start).Round(time.Millisecond), s.appMsgs.Load(), s.appBytes.Load(),
-			s.pingAttempts.Load(), s.pongConfirmed.Load(), s.pongMissed.Load())
+			s.keepaliveMsgs.Load(), s.pingAttempts.Load(), s.pongConfirmed.Load(), s.pongMissed.Load())
 	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		s.relay(clientConn, upConn) // client -> upstream
-		s.terminate()               // first leg to end tears down the pair
+		end := s.relay(clientConn, upConn) // client -> upstream
+		s.clientEnd <- end                 // publish before competing for closeOnce
+		s.terminateWith(end, true)
 	}()
 	go func() {
 		defer wg.Done()
 		end := s.relay(upConn, clientConn) // upstream -> client
-		s.terminateWith(end)
+		s.terminateWith(end, false)
 	}()
 	go s.heartbeat(p.cfg)
+	if s.responsesTurn != nil {
+		go s.responsesKeepalive(responsesKeepaliveInterval)
+	}
 	wg.Wait()
+}
+
+func isResponsesWSPath(path string) bool {
+	switch path {
+	case "/responses", "/v1/responses", "/backend-api/codex/responses":
+		return true
+	default:
+		return false
+	}
 }
 
 // relay copies messages from src to dst: one reader per leg, one writer per
@@ -240,8 +525,29 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 // forwarding rather than buffering whole messages. It reports how the source
 // ended so the peer sees a faithful close status, not a fabricated 1000.
 type relayEnd struct {
-	code  websocket.StatusCode // wire close code when src ended with a close frame
-	clean bool                 // true when src ended with a close frame
+	code        websocket.StatusCode // wire close code when src ended with a close frame
+	clean       bool                 // true when src ended with a close frame
+	writeFailed bool                 // destination failed, source may still be readable
+}
+
+// Don't block writing a final partial read once the source has already failed.
+// A legitimate last chunk may still arrive alongside message EOF.
+type wsMessageReader struct {
+	io.Reader
+	failed  bool
+	inspect *wsTypeInspector
+}
+
+func (r *wsMessageReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.inspect.observe(p[:n])
+	}
+	if err != nil && err != io.EOF {
+		r.failed = true
+		return 0, err
+	}
+	return n, err
 }
 
 func (s *wsSession) relay(src, dst *websocket.Conn) relayEnd {
@@ -249,6 +555,7 @@ func (s *wsSession) relay(src, dst *websocket.Conn) relayEnd {
 	// (bounded buffer) until the peer reads, errors, or the session is
 	// terminated; lifecycle belongs to the peers and cancellation.
 	buf := make([]byte, wsCopyBufferSize)
+	inspectBuf := make([]byte, 0, wsTypeInspectCap)
 	for {
 		typ, reader, err := src.Reader(context.Background())
 		if err != nil {
@@ -258,19 +565,59 @@ func (s *wsSession) relay(src, dst *websocket.Conn) relayEnd {
 			}
 			return relayEnd{clean: false} // abrupt transport failure -> 1006 downstream
 		}
+		started := time.Now()
+		var inspect *wsTypeInspector
+		if s.responsesTurn != nil && typ == websocket.MessageText {
+			inspectBuf = inspectBuf[:0]
+			inspect = &wsTypeInspector{buf: inspectBuf}
+		}
+		if dst == s.upstream {
+			s.uploading.Store(true)
+			select {
+			case <-s.done:
+				return relayEnd{}
+			default:
+			}
+		}
+		lockDownstream := dst == s.client && s.responsesTurn != nil
+		if lockDownstream {
+			s.downWriteMu.Lock()
+		}
 		writer, err := dst.Writer(context.Background(), typ)
 		if err != nil {
-			return relayEnd{clean: false}
+			if lockDownstream {
+				s.downWriteMu.Unlock()
+			}
+			return relayEnd{writeFailed: true}
 		}
-		n, copyErr := io.CopyBuffer(writer, reader, buf)
+		source := &wsMessageReader{Reader: reader, inspect: inspect}
+		n, copyErr := io.CopyBuffer(writer, source, buf)
 		if copyErr != nil {
-			// The destination failed or the session was terminated; the writer
-			// is abandoned without Close (its mutex may be held by the failed
-			// Write) and terminate() force-closes the underlying connection.
-			return relayEnd{clean: false}
+			if lockDownstream {
+				s.downWriteMu.Unlock()
+			}
+			// Never close a partial message writer: Close would send FIN.
+			if source.failed {
+				code := websocket.CloseStatus(copyErr)
+				return relayEnd{code: code, clean: code != -1}
+			}
+			return relayEnd{writeFailed: true}
 		}
-		if err := writer.Close(); err != nil {
-			return relayEnd{clean: false}
+		if lockDownstream {
+			err = s.responsesTurn.finishDownstream(typ, inspect, writer.Close)
+			s.downWriteMu.Unlock()
+		} else {
+			err = writer.Close()
+		}
+		if err != nil {
+			return relayEnd{writeFailed: true}
+		}
+		if s.responsesTurn != nil && dst == s.upstream {
+			messageType, typed := inspect.messageType()
+			s.responsesTurn.clientMessage(typ, messageType, typed, started, time.Now())
+		}
+		if dst == s.upstream {
+			s.uploading.Store(false)
 		}
 		s.appMsgs.Add(1)
 		s.appBytes.Add(n)
@@ -308,22 +655,99 @@ func (s *wsSession) heartbeat(cfg config) {
 	}
 }
 
-// terminate performs first-result, idempotent teardown. The client leg gets a
-// polite close frame so a peer reading it sees a real close status; a short
-// grace lets the close handshake complete before the socket is forced. The
-// upstream leg is closed immediately since nothing needs its handshake.
+// responsesKeepalive emits one neutral downstream application message after
+// each full interval without a real downstream Responses event. It uses one
+// rearmed timer rather than a ticker, so shutdown or a terminal event cannot
+// leave a backlog of stale ticks. Synthetic writes deliberately do not update
+// lastDownWrite: the control Ping/Pong probe cadence remains independent.
+func (s *wsSession) responsesKeepalive(interval time.Duration) {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	delay := s.responsesTurn.nextDelay(time.Now(), interval)
+	for {
+		resetTimer(timer, delay)
+		select {
+		case <-s.done:
+			return
+		case <-s.responsesTurn.changed:
+			// Recompute immediately on arm, disarm, or a real event.
+		case <-timer.C:
+			if !s.downWriteMu.TryLock() {
+				// Drop this tick. A real message owns the writer until its final fragment.
+				delay = interval
+				continue
+			}
+			err := s.writeResponsesKeepalive(interval)
+			s.downWriteMu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+		delay = s.responsesTurn.nextDelay(time.Now(), interval)
+	}
+}
+
+func (s *wsSession) writeResponsesKeepalive(interval time.Duration) error {
+	select {
+	case <-s.done:
+		return context.Canceled
+	default:
+	}
+	if !s.responsesTurn.due(time.Now(), interval) {
+		return nil
+	}
+	if err := s.client.Write(context.Background(), websocket.MessageText, wsResponsesKeepaliveBody); err != nil {
+		return err
+	}
+	s.keepaliveMsgs.Add(1)
+	s.responsesTurn.sent(time.Now())
+	return nil
+}
+
+// Leave the data message unfinished. A Close control frame flushes preceding
+// fragments and tells the upstream the client went away. A bare TCP drop can
+// look like a complete message to older WebSocket readers (coder/websocket#578).
+func (s *wsSession) cancelUpload(end relayEnd, fromClient bool) {
+	// CloseNow waits for an in-progress Close, so bound it at the wire.
+	force := time.AfterFunc(2*time.Second, func() { _ = s.upstreamWire.Close() })
+	defer force.Stop()
+	code := websocket.StatusGoingAway
+	if fromClient && end.clean {
+		code = end.code
+	} else if !fromClient && end.writeFailed {
+		// Acknowledging a client Close can fail the reverse write before
+		// Reader returns its code. Wake the reader, but reserve time for
+		// upstream Close if the upload is blocked writing a fragment.
+		_ = s.client.CloseNow()
+		select {
+		case client := <-s.clientEnd:
+			if client.clean {
+				code = client.code
+			}
+		case <-time.After(time.Second):
+		}
+	}
+	_ = s.upstream.Close(code, "")
+}
+
+// Local shutdown uses the same teardown as either relay.
 func (s *wsSession) terminate() {
-	s.terminateWith(relayEnd{code: websocket.StatusNormalClosure, clean: true})
+	s.terminateWith(relayEnd{code: websocket.StatusNormalClosure, clean: true}, false)
 }
 
 // terminateWith tears the pair down, forwarding the real close status to the
 // client when the upstream ended with a close frame, or dropping the socket
 // (abnormal 1006) when the upstream died on the transport.
-func (s *wsSession) terminateWith(end relayEnd) {
+func (s *wsSession) terminateWith(end relayEnd, fromClient bool) {
 	s.closeOnce.Do(func() {
 		close(s.done)
-		_ = s.upstream.CloseNow()
-		if !end.clean {
+		// A client-bound write failure can win teardown while an upload is open.
+		if s.uploading.Load() {
+			s.cancelUpload(end, fromClient)
+		} else {
+			_ = s.upstream.CloseNow()
+		}
+		if fromClient || !end.clean {
 			// Abrupt upstream failure: don't fabricate a clean close; let the
 			// client observe abnormal closure.
 			_ = s.client.CloseNow()

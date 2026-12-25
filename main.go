@@ -39,11 +39,15 @@ type config struct {
 	wsPingInterval        time.Duration
 	wsPingTimeout         time.Duration
 	wsHandshakeTimeout    time.Duration
+	wsResponsesKeepalive  bool
+	// Deployment fixes this at 25s; tests may substitute a scaled duration.
+	wsResponsesKeepaliveInterval time.Duration
 }
 
 type proxy struct {
 	cfg         config
 	fallback    *httputil.ReverseProxy
+	decodeSlots chan struct{}
 	client      *http.Client
 	wsTransport *http.Transport
 	wsMu        sync.Mutex
@@ -198,6 +202,10 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	wsResponsesKeepalive, err := envBool("WS_RESPONSES_KEEPALIVE", false)
+	if err != nil {
+		return config{}, err
+	}
 	if wsPingInterval > 0 && wsPingTimeout >= wsPingInterval {
 		return config{}, errors.New("WS_PING_TIMEOUT must be less than WS_PING_INTERVAL")
 	}
@@ -205,7 +213,8 @@ func loadConfig() (config, error) {
 		upstream: u, listen: listen, wait: wait, idle: idle, maxBody: maxBody,
 		requireNoDefaultRoute: requireNoDefaultRoute,
 		wsPingInterval:        wsPingInterval, wsPingTimeout: wsPingTimeout,
-		wsHandshakeTimeout: wsHandshakeTimeout,
+		wsHandshakeTimeout:   wsHandshakeTimeout,
+		wsResponsesKeepalive: wsResponsesKeepalive, wsResponsesKeepaliveInterval: defaultWSResponsesKeepaliveInterval,
 	}, nil
 }
 
@@ -308,7 +317,7 @@ func newProxy(cfg config) *proxy {
 			return http.ErrUseLastResponse
 		},
 	}
-	return &proxy{cfg: cfg, fallback: rp, client: client, wsTransport: transport}
+	return &proxy{cfg: cfg, fallback: rp, client: client, wsTransport: transport, decodeSlots: make(chan struct{}, 2)}
 }
 
 type inspectMode int
@@ -326,7 +335,24 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok\n")
 		return
 	}
-	kind, body, mode := p.inspect(r)
+	if streamsResponsesUpload(r) {
+		rejection, inspectable := p.prepareCompressedUpload(w, r)
+		if rejection != 0 {
+			rejectUpload(w, rejection)
+			return
+		}
+		if inspectable {
+			p.serveResponsesUpload(w, r)
+			return
+		}
+		p.servePassThrough(w, r)
+		return
+	}
+	kind, body, mode, rejection := p.inspect(w, r)
+	if rejection != 0 {
+		rejectUpload(w, rejection)
+		return
+	}
 	if mode == modePassThrough && isWSUpgrade(r) {
 		p.serveWebSocket(w, r)
 		return
@@ -338,38 +364,77 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case modeNonStream:
 		p.serveNonStream(w, r)
 	default:
-		p.fallback.ServeHTTP(w, r)
+		p.servePassThrough(w, r)
 	}
 }
 
-func (p *proxy) inspect(r *http.Request) (streamKind, []byte, inspectMode) {
+func streamsResponsesUpload(r *http.Request) bool {
+	return kindFor(r.Method, r.URL.Path) == streamResponses && !isWSUpgrade(r) && r.Body != nil && isJSON(r.Header.Get("Content-Type"))
+}
+
+func (p *proxy) servePassThrough(w http.ResponseWriter, r *http.Request) {
+	if decoded, ok := r.Body.(*decodedRequestBody); ok {
+		// ReverseProxy must not close the decoder before an early response is relayed.
+		defer decoded.Close()
+		r.Body = io.NopCloser(decoded)
+		if r.ProtoMajor == 1 {
+			if err := http.NewResponseController(w).EnableFullDuplex(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+		}
+		relay := *p.fallback
+		relay.Transport = decoded.transport(p.wsTransport)
+		relay.ErrorHandler = uploadProxyError
+		relay.ServeHTTP(w, r)
+		return
+	}
+	p.fallback.ServeHTTP(w, r)
+}
+
+func (p *proxy) inspect(w http.ResponseWriter, r *http.Request) (streamKind, []byte, inspectMode, int) {
 	kind := kindFor(r.Method, r.URL.Path)
 	if kind == streamNone || r.Body == nil || !isJSON(r.Header.Get("Content-Type")) {
-		return streamNone, nil, modePassThrough
+		return streamNone, nil, modePassThrough, 0
 	}
+	if kind == streamResponses && !isWSUpgrade(r) {
+		rejection, inspectable := p.prepareCompressedUpload(w, r)
+		if rejection != 0 {
+			return streamNone, nil, modePassThrough, rejection
+		}
+		if !inspectable {
+			return streamNone, nil, modePassThrough, 0
+		}
+	}
+	decoded, compressed := r.Body.(*decodedRequestBody)
 	body, err := io.ReadAll(io.LimitReader(r.Body, p.cfg.maxBody+1))
-	if err != nil {
-		r.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
-		return streamNone, nil, modePassThrough
+	if err != nil && compressed {
+		_ = r.Body.Close()
+		return streamNone, nil, modePassThrough, compressedUploadErrorStatus(err)
 	}
-	if int64(len(body)) > p.cfg.maxBody {
+	if err != nil || int64(len(body)) > p.cfg.maxBody {
+		if compressed {
+			decoded.prefix = bytes.NewReader(body)
+			return streamNone, nil, modePassThrough, 0
+		}
 		r.Body = struct {
 			io.Reader
 			io.Closer
 		}{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
-		return streamNone, nil, modePassThrough
+		return streamNone, nil, modePassThrough, 0
 	}
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	// A zero length would make ReverseProxy drop Body and permit POST retries.
+	if compressed && len(body) > 0 {
+		r.ContentLength = int64(len(body))
+	}
 	var envelope struct {
 		Stream     *bool           `json:"stream"`
 		Background json.RawMessage `json:"background"`
 	}
 	if json.Unmarshal(body, &envelope) != nil {
-		return streamNone, nil, modePassThrough
+		return streamNone, nil, modePassThrough, 0
 	}
 	if envelope.Stream != nil && *envelope.Stream {
 		// Background responses carry the standard resume contract: an early
@@ -377,11 +442,212 @@ func (p *proxy) inspect(r *http.Request) (streamKind, []byte, inspectMode) {
 		// cursor before the real task exists (design D7). Only an exact JSON
 		// boolean true opts in; other values keep foreground behavior.
 		if kind == streamResponses && string(bytes.TrimSpace(envelope.Background)) == "true" {
-			return streamNone, nil, modePassThrough
+			return streamNone, nil, modePassThrough, 0
 		}
-		return kind, body, modeStream
+		return kind, body, modeStream, 0
 	}
-	return kind, body, modeNonStream
+	return kind, body, modeNonStream, 0
+}
+
+type uploadInspection struct {
+	mode  inspectMode
+	err   error
+	early bool
+}
+
+// maxUploadPrimerBytes is a fixed startup window, not an eligibility prefix.
+// It preserves small-upload compressed validation while keeping large uploads
+// streaming; no classification is made until JSON EOF.
+const maxUploadPrimerBytes = 4 << 10
+
+type uploadPrimer struct {
+	prefix     []byte
+	scanner    jsonUploadScanner
+	inspection *uploadInspection
+}
+
+func primeUpload(body io.Reader, limit int64) uploadPrimer {
+	buf := make([]byte, 0, int(limit))
+	var primer uploadPrimer
+	for int64(len(buf)) < limit {
+		n, err := body.Read(buf[len(buf):cap(buf)])
+		if n > 0 {
+			if !primer.scanner.invalid {
+				primer.scanner.Write(buf[len(buf) : len(buf)+n])
+			}
+			buf = buf[:len(buf)+n]
+		}
+		if err == nil {
+			continue
+		}
+		mode := modePassThrough
+		if errors.Is(err, io.EOF) {
+			mode = primer.scanner.finish()
+		}
+		primer.inspection = &uploadInspection{mode: mode, err: err}
+		break
+	}
+	primer.prefix = buf
+	return primer
+}
+
+// inspectingUploadBody validates the plaintext upload as the transport streams
+// it upstream. It deliberately keeps only fixed-size JSON parser state.
+type inspectingUploadBody struct {
+	prefix  []byte
+	body    io.ReadCloser
+	scanner jsonUploadScanner
+	done    chan uploadInspection
+	once    sync.Once
+}
+
+func newInspectingUploadBody(body io.ReadCloser, primer uploadPrimer) *inspectingUploadBody {
+	return &inspectingUploadBody{prefix: primer.prefix, body: body, scanner: primer.scanner, done: make(chan uploadInspection, 1)}
+}
+
+func (b *inspectingUploadBody) Read(p []byte) (int, error) {
+	if len(b.prefix) != 0 {
+		n := copy(p, b.prefix)
+		b.prefix = b.prefix[n:]
+		return n, nil
+	}
+	n, err := b.body.Read(p)
+	if n > 0 && !b.scanner.invalid {
+		b.scanner.Write(p[:n])
+	}
+	if err != nil {
+		mode := modePassThrough
+		if errors.Is(err, io.EOF) {
+			mode = b.scanner.finish()
+		}
+		b.once.Do(func() { b.done <- uploadInspection{mode: mode, err: err} })
+	}
+	return n, err
+}
+
+func (b *inspectingUploadBody) Close() error {
+	return b.body.Close()
+}
+
+// serveResponsesUpload starts large upstream POSTs after only a fixed-size
+// primer, scans the same plaintext bytes that the transport consumes, and
+// chooses the heartbeat mode only when the complete JSON document is validated.
+func (p *proxy) serveResponsesUpload(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor == 1 {
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+	}
+	primerLimit := min(maxUploadPrimerBytes, p.cfg.maxBody+1)
+	if primerLimit < 1 {
+		primerLimit = maxUploadPrimerBytes
+	}
+	_, compressed := r.Body.(*decodedRequestBody)
+	primer := primeUpload(r.Body, primerLimit)
+	if primer.inspection != nil {
+		_ = r.Body.Close()
+		inspection := *primer.inspection
+		if inspection.err != nil && !errors.Is(inspection.err, io.EOF) {
+			writeUpstreamError(w, inspection.err)
+			return
+		}
+		req := p.newUpstreamRequest(r)
+		req.Body = io.NopCloser(bytes.NewReader(primer.prefix))
+		if compressed && len(primer.prefix) > 0 {
+			req.ContentLength = int64(len(primer.prefix))
+		}
+		result := p.startUpstream(req)
+		p.serveInspectedResponsesUpload(w, r, result, inspection)
+		return
+	}
+
+	req := p.newUpstreamRequest(r)
+	inspecting := newInspectingUploadBody(req.Body, primer)
+	req.Body = io.NopCloser(inspecting)
+	client := p.client
+	if decoded, ok := r.Body.(*decodedRequestBody); ok {
+		decodedClient := *p.client
+		decodedClient.Transport = decoded.transport(p.wsTransport)
+		client = &decodedClient
+	}
+	result := startUpstream(client, req, inspecting)
+	defer inspecting.Close()
+	select {
+	case inspection := <-inspecting.done:
+		if inspection.early && r.ProtoMajor == 1 {
+			// After relaying the response, unblock the transport's pending upload read before Close drains it.
+			defer func() { _ = http.NewResponseController(w).SetReadDeadline(time.Now()) }()
+		}
+		p.serveInspectedResponsesUpload(w, r, result, inspection)
+	case <-r.Context().Done():
+		drainResult(result)
+	}
+}
+
+func (p *proxy) serveInspectedResponsesUpload(w http.ResponseWriter, r *http.Request, result chan upstreamResult, inspection uploadInspection) {
+	var upload *uploadError
+	if errors.As(inspection.err, &upload) {
+		drainResult(result)
+		writeUpstreamError(w, inspection.err)
+		return
+	}
+	switch inspection.mode {
+	case modeStream:
+		p.serveStreamResult(w, r, streamResponses, result)
+	case modeNonStream:
+		p.serveNonStreamResult(w, r, result)
+	default:
+		p.relayTransparentResult(w, r, result)
+	}
+}
+
+func (p *proxy) relayTransparentResult(w http.ResponseWriter, r *http.Request, result <-chan upstreamResult) {
+	select {
+	case got := <-result:
+		p.relayUpstreamResult(w, got)
+	case <-r.Context().Done():
+		drainResult(result)
+	}
+}
+
+func (p *proxy) relayUpstreamResult(w http.ResponseWriter, got upstreamResult) {
+	if got.err != nil {
+		writeUpstreamError(w, got.err)
+		return
+	}
+	if got.response == nil {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	defer got.response.Body.Close()
+	copyHeader(w.Header(), got.response.Header)
+	w.WriteHeader(got.response.StatusCode)
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		panic(http.ErrAbortHandler)
+	}
+	if _, err := io.Copy(flushResponseWriter{w}, got.response.Body); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+type flushResponseWriter struct{ http.ResponseWriter }
+
+func (w flushResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+	return n, err
+}
+
+func writeUpstreamError(w http.ResponseWriter, err error) {
+	var upload *uploadError
+	if errors.As(err, &upload) {
+		rejectUpload(w, compressedUploadErrorStatus(upload))
+		return
+	}
+	w.WriteHeader(http.StatusBadGateway)
 }
 
 func kindFor(method, path string) streamKind {
@@ -410,7 +676,7 @@ type upstreamResult struct {
 	err      error
 }
 
-func (p *proxy) serveStream(w http.ResponseWriter, r *http.Request, kind streamKind) {
+func (p *proxy) newUpstreamRequest(r *http.Request) *http.Request {
 	req := r.Clone(r.Context())
 	req.URL = joinURL(p.cfg.upstream, r.URL)
 	req.Host = p.cfg.upstream.Host
@@ -418,13 +684,33 @@ func (p *proxy) serveStream(w http.ResponseWriter, r *http.Request, kind streamK
 	req.Header = r.Header.Clone()
 	removeHopHeaders(req.Header)
 	req.Header.Set("Accept-Encoding", "identity")
+	req.GetBody = nil
+	return req
+}
 
+func startUpstream(client *http.Client, req *http.Request, inspecting *inspectingUploadBody) chan upstreamResult {
 	result := make(chan upstreamResult, 1)
 	go func() {
-		resp, err := p.client.Do(req)
+		resp, err := client.Do(req)
+		if inspecting != nil {
+			// Publish whichever happened first, even if the handler wakes after both events.
+			inspecting.once.Do(func() { inspecting.done <- uploadInspection{mode: modePassThrough, early: true} })
+		}
 		result <- upstreamResult{resp, err}
 	}()
+	return result
+}
 
+func (p *proxy) startUpstream(req *http.Request) chan upstreamResult {
+	return startUpstream(p.client, req, nil)
+}
+
+func (p *proxy) serveStream(w http.ResponseWriter, r *http.Request, kind streamKind) {
+	result := p.startUpstream(p.newUpstreamRequest(r))
+	p.serveStreamResult(w, r, kind, result)
+}
+
+func (p *proxy) serveStreamResult(w http.ResponseWriter, r *http.Request, kind streamKind, result chan upstreamResult) {
 	timer := time.NewTimer(p.cfg.wait)
 	defer timer.Stop()
 	select {
@@ -435,7 +721,6 @@ func (p *proxy) serveStream(w http.ResponseWriter, r *http.Request, kind streamK
 		case got := <-result:
 			p.handleAtThreshold(w, r, kind, got)
 		default:
-			p.openSlow(w, kind)
 			p.handleAfterThreshold(w, r, kind, result)
 		}
 	case <-r.Context().Done():
@@ -453,20 +738,11 @@ func (p *proxy) serveStream(w http.ResponseWriter, r *http.Request, kind streamK
 // Clients speaking HTTP/1.0 get plain passthrough because 1xx is undefined
 // there.
 func (p *proxy) serveNonStream(w http.ResponseWriter, r *http.Request) {
-	req := r.Clone(r.Context())
-	req.URL = joinURL(p.cfg.upstream, r.URL)
-	req.Host = p.cfg.upstream.Host
-	req.RequestURI = ""
-	req.Header = r.Header.Clone()
-	removeHopHeaders(req.Header)
-	req.Header.Set("Accept-Encoding", "identity")
+	result := p.startUpstream(p.newUpstreamRequest(r))
+	p.serveNonStreamResult(w, r, result)
+}
 
-	result := make(chan upstreamResult, 1)
-	go func() {
-		resp, err := p.client.Do(req)
-		result <- upstreamResult{resp, err}
-	}()
-
+func (p *proxy) serveNonStreamResult(w http.ResponseWriter, r *http.Request, result chan upstreamResult) {
 	heartbeat := time.NewTicker(p.cfg.idle)
 	defer heartbeat.Stop()
 	canInterim := r.ProtoAtLeast(1, 1)
@@ -541,7 +817,7 @@ func (p *proxy) handleAtThreshold(w http.ResponseWriter, r *http.Request, kind s
 	case rr := <-reads:
 		p.handleInitialRead(w, r, kind, reads, detector, got.response, rr)
 	default:
-		p.openSlow(w, kind)
+		p.openSlow(w, detector)
 		p.copySSEAfter(w, r, kind, reads, p.cfg.idle, detector)
 	}
 }
@@ -555,7 +831,7 @@ func (p *proxy) handleBeforeThresholdReads(w http.ResponseWriter, r *http.Reques
 		case rr := <-reads:
 			p.handleInitialRead(w, r, kind, reads, detector, resp, rr)
 		default:
-			p.openSlow(w, kind)
+			p.openSlow(w, detector)
 			p.copySSEAfter(w, r, kind, reads, p.cfg.idle, detector)
 		}
 	case <-r.Context().Done():
@@ -566,30 +842,23 @@ func (p *proxy) handleInitialRead(w http.ResponseWriter, r *http.Request, kind s
 	copyHeader(w.Header(), resp.Header)
 	w.Header().Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
-	if len(rr.data) > 0 {
-		detector.Write(rr.data)
-		if !writeFrame(w, rr.data) {
-			return
-		}
+	if detector.forward(w, r, rr) {
+		p.copySSEAfter(w, r, kind, reads, p.cfg.idle, detector)
 	}
-	if rr.err != nil {
-		if !errors.Is(rr.err, io.EOF) && r.Context().Err() == nil && !detector.terminal {
-			writeFrame(w, errorFrame(kind))
-		}
-		return
-	}
-	p.copySSEAfter(w, r, kind, reads, p.cfg.idle, detector)
 }
 
-func (p *proxy) openSlow(w http.ResponseWriter, kind streamKind) {
+func (p *proxy) openSlow(w http.ResponseWriter, detector *terminalDetector) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	writeFrame(w, keepaliveFrame(kind))
+	detector.prefixed = true
+	writeFrame(w, keepaliveFrame(detector.kind))
 }
 
 func (p *proxy) handleAfterThreshold(w http.ResponseWriter, r *http.Request, kind streamKind, result <-chan upstreamResult) {
+	detector := newTerminalDetector(kind)
+	p.openSlow(w, detector)
 	lastWrite := time.Now()
 	timer := time.NewTimer(p.cfg.idle)
 	defer timer.Stop()
@@ -613,7 +882,7 @@ func (p *proxy) handleAfterThreshold(w http.ResponseWriter, r *http.Request, kin
 				continue
 			}
 			remaining := p.cfg.idle - time.Since(lastWrite)
-			p.copySSEAfter(w, r, kind, streamReads(r.Context(), got.response.Body), remaining, newTerminalDetector(kind))
+			p.copySSEAfter(w, r, kind, streamReads(r.Context(), got.response.Body), remaining, detector)
 			return
 		case frame := <-errorFrames:
 			if frame == nil {
@@ -651,6 +920,13 @@ type terminalDetector struct {
 	kind     streamKind
 	buffer   []byte
 	terminal bool
+	started  bool // Resolved the upstream Responses preamble.
+	prefixed bool // A heartbeat preceded the upstream bytes.
+	// Responses keeps only data values in buffer. Comments never consume the payload budget.
+	pending  bool // A non-comment field since the last blank line.
+	afterCR  bool
+	field    int  // Matched bytes of "data:", or -1 for another field.
+	lostData bool // The current payload exceeded the detection limit.
 }
 
 func newTerminalDetector(kind streamKind) *terminalDetector {
@@ -659,6 +935,10 @@ func newTerminalDetector(kind streamKind) *terminalDetector {
 
 func (d *terminalDetector) Write(chunk []byte) {
 	if d.terminal || len(chunk) == 0 {
+		return
+	}
+	if d.kind == streamResponses {
+		d.writeResponses(chunk)
 		return
 	}
 	if len(d.buffer)+len(chunk) > maxSSEEventSize {
@@ -699,6 +979,125 @@ func sseEventEnd(data []byte) (int, int) {
 	return end, size
 }
 
+func (d *terminalDetector) canHeartbeat() bool {
+	if d.terminal || d.pending || d.field != 0 {
+		return false
+	}
+	if d.kind == streamResponses && !d.started {
+		// A possible BOM is safe only if we have not forwarded it.
+		return d.prefixed || len(d.buffer) == 0
+	}
+	return true
+}
+
+func (d *terminalDetector) forward(w http.ResponseWriter, r *http.Request, rr readResult) bool {
+	data := rr.data
+	if d.kind == streamResponses && !d.started {
+		// After a startup comment, a BOM would become part of the first SSE field name.
+		bom := []byte("\ufeff")
+		if len(d.buffer) != 0 {
+			data = append(d.buffer, data...)
+			d.buffer = nil
+		}
+		if rr.err == nil && len(data) < len(bom) && bytes.HasPrefix(bom, data) {
+			d.buffer = data
+			return d.prefixed || len(rr.data) == 0 || writeFrame(w, rr.data)
+		}
+		d.started = true
+		data = bytes.TrimPrefix(data, bom)
+		if d.prefixed {
+			rr.data = data
+		}
+	}
+	d.Write(data)
+	if len(rr.data) > 0 && !writeFrame(w, rr.data) {
+		return false
+	}
+	if rr.err == nil {
+		return true
+	}
+	if !errors.Is(rr.err, io.EOF) && r.Context().Err() == nil && !d.terminal {
+		frame := errorFrame(d.kind)
+		if d.kind == streamResponses && (d.pending || d.field != 0) {
+			// Only a known JSON whitespace prefix can safely precede the error payload.
+			if d.lostData || len(bytes.Trim(d.buffer, " \t\r\n")) != 0 {
+				panic(http.ErrAbortHandler)
+			}
+			// Reset an unfinished event name without dispatching an empty event to SDKs.
+			prefix := "event:\n"
+			if d.field != 0 || d.afterCR {
+				prefix = "\n" + prefix
+			}
+			frame = append([]byte(prefix), frame...)
+		}
+		writeFrame(w, frame)
+	}
+	return false
+}
+
+func (d *terminalDetector) writeResponses(chunk []byte) {
+	const field = "data:"
+	for _, b := range chunk {
+		if d.afterCR && b == '\n' {
+			d.afterCR = false
+			continue
+		}
+		d.afterCR = b == '\r'
+		if b == '\r' || b == '\n' {
+			if d.field == 0 {
+				if len(d.buffer) != 0 && !d.lostData && isTerminalResponse(d.buffer) {
+					d.terminal = true
+					d.buffer = nil
+					return
+				}
+				d.buffer = d.buffer[:0]
+				d.pending, d.lostData = false, false
+			} else if d.field == len("data") {
+				d.appendResponseByte('\n') // A bare data field has an empty value.
+			}
+			d.field = 0
+			continue
+		}
+		if d.field == 0 && b != ':' {
+			d.pending = true
+		}
+		if d.field < 0 {
+			continue
+		}
+		if d.field < len(field) {
+			if b != field[d.field] {
+				d.field = -1
+				continue
+			}
+			d.field++
+			if d.field == len(field) {
+				// Separate data lines; the first LF is harmless JSON whitespace.
+				d.appendResponseByte('\n')
+			}
+			continue
+		}
+		d.appendResponseByte(b)
+	}
+}
+
+func (d *terminalDetector) appendResponseByte(b byte) {
+	if len(d.buffer) == maxSSEEventSize {
+		d.lostData = true
+		return
+	}
+	d.buffer = append(d.buffer, b)
+}
+
+func isTerminalResponse(payload []byte) bool {
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(payload, &event) != nil {
+		return false
+	}
+	return event.Type == "error" || event.Type == "response.completed" || event.Type == "response.failed" || event.Type == "response.incomplete"
+}
+
 func isTerminalEvent(kind streamKind, raw []byte) bool {
 	var eventName string
 	var dataLines []string
@@ -722,13 +1121,7 @@ func isTerminalEvent(kind streamKind, raw []byte) bool {
 		}
 		return json.Unmarshal([]byte(payload), &event) == nil && len(event.Error) > 0 && string(event.Error) != "null"
 	case streamResponses:
-		var event struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal([]byte(payload), &event) != nil {
-			return false
-		}
-		return event.Type == "error" || event.Type == "response.completed" || event.Type == "response.failed" || event.Type == "response.incomplete"
+		return isTerminalResponse([]byte(payload))
 	case streamMessages:
 		if eventName == "error" || eventName == "message_stop" {
 			return true
@@ -771,37 +1164,24 @@ func (p *proxy) copySSEAfter(w http.ResponseWriter, r *http.Request, kind stream
 	for {
 		select {
 		case rr := <-reads:
-			if len(rr.data) > 0 {
-				detector.Write(rr.data)
-				if !writeFrame(w, rr.data) {
-					return
-				}
-			}
-			if rr.err != nil {
-				if !errors.Is(rr.err, io.EOF) && r.Context().Err() == nil && !detector.terminal {
-					writeFrame(w, errorFrame(kind))
-				}
+			if !detector.forward(w, r, rr) {
 				return
 			}
 			resetTimer(timer, p.cfg.idle)
 		case <-timer.C:
 			select {
 			case rr := <-reads:
-				if len(rr.data) > 0 {
-					detector.Write(rr.data)
-					if !writeFrame(w, rr.data) {
-						return
-					}
-				}
-				if rr.err != nil {
-					if !errors.Is(rr.err, io.EOF) && r.Context().Err() == nil && !detector.terminal {
-						writeFrame(w, errorFrame(kind))
-					}
+				if !detector.forward(w, r, rr) {
 					return
 				}
 			default:
-				if !detector.terminal && !writeFrame(w, keepaliveFrame(kind)) {
-					return
+				if detector.canHeartbeat() {
+					if !detector.started {
+						detector.prefixed = true
+					}
+					if !writeFrame(w, keepaliveFrame(kind)) {
+						return
+					}
 				}
 			}
 			resetTimer(timer, p.cfg.idle)
