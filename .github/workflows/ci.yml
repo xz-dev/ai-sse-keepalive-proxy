@@ -23,6 +23,7 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
+      - run: bash ops/scripts/ci/test-immutable-tag-guard.sh
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
@@ -45,6 +46,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse to overwrite the commit tag
+        run: bash ops/scripts/ci/immutable-tag-guard.sh "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}"
       - uses: docker/metadata-action@v5
         id: meta
         with:
@@ -57,6 +60,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.created=1970-01-01T00:00:00Z
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -64,3 +68,24 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
+      - name: Verify published image runtime contract
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="ghcr.io/${GITHUB_REPOSITORY,,}@${DIGEST}"
+          docker pull "$ref"
+          test "$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          test "$(docker image inspect "$ref" --format '{{json .Config.User}}')" = '"65534:65534"'
+          test "$(docker image inspect "$ref" --format '{{json .Config.Entrypoint}}')" = '["/ai-sse-keepalive-proxy"]'
+          id=$(docker run --rm --network none --read-only --cap-drop ALL --memory 160m --memory-swap 160m \
+            -e UPSTREAM_URL=http://127.0.0.1:9 -e LISTEN_ADDR=127.0.0.1:8080 \
+            -e WS_PING_INTERVAL=15s -e WS_PING_TIMEOUT=5s -e GOMEMLIMIT=96MiB -d "$ref")
+          trap 'docker logs "$id"; docker rm -f "$id"' EXIT
+          for attempt in $(seq 1 30); do
+            if docker exec "$id" /ai-sse-keepalive-proxy healthcheck; then exit 0; fi
+            sleep 2
+          done
+          exit 1
