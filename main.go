@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -1377,6 +1378,25 @@ func (w *logWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 func (w *logWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+func requestLogPath(r *http.Request) string {
+	// URL.Path is already decoded. Never echo a partial ID split by an escaped slash.
+	base, tail, found := strings.Cut(r.URL.Path, "/responses/")
+	if found && tail != "" {
+		route := path.Clean(base + "/responses")
+		switch route {
+		case "/responses", "/v1/responses", "/backend-api/codex/responses":
+			if r.Method == http.MethodPost && (tail == "compact" || tail == "input_tokens") {
+				return route + "/" + tail
+			}
+			if strings.HasSuffix(strings.TrimRight(tail, "/"), "/cancel") {
+				return route + "/[redacted]/cancel"
+			}
+			return route + "/[redacted]"
+		}
+	}
+	return r.URL.EscapedPath()
+}
+
 func logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -1386,6 +1406,6 @@ func logging(next http.Handler) http.Handler {
 		if status == 0 {
 			status = http.StatusOK
 		}
-		log.Printf("method=%s path=%s status=%d duration=%s", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond))
+		log.Printf("method=%s path=%s status=%d duration=%s", r.Method, requestLogPath(r), status, time.Since(start).Round(time.Millisecond))
 	})
 }

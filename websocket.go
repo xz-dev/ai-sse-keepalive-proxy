@@ -490,7 +490,7 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	s.lastDownWrite.Store(time.Now().UnixNano())
 	p.registerWS(s)
 	start := time.Now()
-	log.Printf("ws open id=%d path=%s subproto=%q", s.id, r.URL.Path, selectedSub)
+	log.Printf("ws open id=%d path=%s subproto=%q", s.id, requestLogPath(r), selectedSub)
 	defer func() {
 		s.terminate()
 		p.unregisterWS(s)
