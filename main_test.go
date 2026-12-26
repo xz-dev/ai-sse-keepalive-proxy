@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -1702,6 +1703,106 @@ func TestCompressedResponsesDecoderAdmission(t *testing.T) {
 			r.Body.Close()
 			r.Body.Close() // Both Transport and ReverseProxy may close a request.
 		}
+	}
+}
+
+func TestCompressedResponsesDecoderSlotsFollowUploadEOF(t *testing.T) {
+	plain := []byte(`{"stream":true,"pad":"` + strings.Repeat("x", 8192) + `"}`)
+	wire := compressedUpload(t, "deflate", plain)
+	started, finished := make(chan struct{}, 2), make(chan struct{}, 2)
+	var uploads sync.WaitGroup
+	defer uploads.Wait()
+	release := make(chan struct{})
+	defer close(release)
+	var probes atomic.Int32
+	p, _ := testProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("probe") {
+			probes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		started <- struct{}{}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(body, plain) {
+			t.Errorf("upload: len=%d err=%v", len(body), err)
+		}
+		if r.URL.Query().Has("sse") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, ": ready\n\n")
+			w.(http.Flusher).Flush()
+		}
+		finished <- struct{}{}
+		<-release
+	}), time.Minute, time.Minute, defaultMaxBody)
+	client := p.Client()
+	client.Timeout = 5 * time.Second
+	var writers []*io.PipeWriter
+	for _, suffix := range []string{"", "?sse"} {
+		r, w := io.Pipe()
+		defer w.Close()
+		writers = append(writers, w)
+		req, _ := http.NewRequest(http.MethodPost, p.URL+"/v1/responses"+suffix, r)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "deflate")
+		uploads.Go(func() {
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			io.Copy(io.Discard, resp.Body)
+		})
+		// Send the zlib trailer but withhold HTTP EOF.
+		if _, err := w.Write(wire); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := func(ready chan struct{}, status int, calls int32) {
+		t.Helper()
+		for range 2 {
+			select {
+			case <-ready:
+			case <-time.After(3 * time.Second):
+				t.Fatal("waiting for upstream uploads")
+			}
+		}
+		req, _ := http.NewRequest(http.MethodPost, p.URL+"/v1/responses?probe", bytes.NewReader(compressedUpload(t, "gzip", []byte(`{}`))))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body := readAll(t, resp); resp.StatusCode != status || probes.Load() != calls {
+			t.Fatalf("probe: status=%d calls=%d body=%q", resp.StatusCode, probes.Load(), body)
+		}
+	}
+	probe(started, http.StatusServiceUnavailable, 0)
+	for _, w := range writers {
+		w.Close()
+	}
+	probe(finished, http.StatusNoContent, 1)
+}
+
+func TestCompressedResponsesDecoderEOFReplay(t *testing.T) {
+	p := newProxy(config{maxBody: 32})
+	plain := bytes.Repeat([]byte("x"), 33)
+	r := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(compressedUpload(t, "gzip", plain)))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Content-Encoding", "gzip")
+	if _, _, _, status := p.inspect(nil, r); status != 0 {
+		t.Fatalf("unexpected rejection: %d", status)
+	}
+	defer r.Body.Close()
+	if got, err := io.ReadAll(r.Body); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("replay: got=%q err=%v", got, err)
+	}
+	if r.Body.(*decodedRequestBody).decoder != nil || len(p.decodeSlots) != 0 {
+		t.Fatal("decoder retained after EOF")
+	}
+	if n, err := r.Body.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("repeat read: n=%d err=%v", n, err)
 	}
 }
 

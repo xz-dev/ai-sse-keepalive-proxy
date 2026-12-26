@@ -106,6 +106,16 @@ func (b *decodedRequestBody) Read(p []byte) (n int, err error) {
 		b.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
+	// A bounded inspection can leave a prefix to replay even after EOF.
+	if b.prefix != nil && b.prefix.Len() > 0 {
+		b.mu.Unlock()
+		return b.prefix.Read(p)
+	}
+	b.prefix = nil
+	if b.complete {
+		b.mu.Unlock()
+		return 0, io.EOF
+	}
 	done := make(chan struct{})
 	b.readDone = done
 	b.mu.Unlock()
@@ -118,18 +128,13 @@ func (b *decodedRequestBody) Read(p []byte) (n int, err error) {
 		}
 		if err == io.EOF {
 			b.complete = true
+			b.releaseDecoder()
 		}
 		b.readDone = nil
 		close(done)
 		b.mu.Unlock()
 	}()
 
-	if b.prefix != nil {
-		if b.prefix.Len() > 0 {
-			return b.prefix.Read(p)
-		}
-		b.prefix = nil
-	}
 	n, err = b.decoder.Read(p)
 	if err == io.EOF {
 		// zlib stops at its trailer; require the end of the HTTP body as well.
@@ -141,6 +146,15 @@ func (b *decodedRequestBody) Read(p []byte) (n int, err error) {
 		return n, &uploadError{err}
 	}
 	return n, err
+}
+
+// Read releases at validated EOF; Close waits for any pending Read first.
+func (b *decodedRequestBody) releaseDecoder() {
+	if b.decoder != nil {
+		_ = b.decoder.Close()
+		b.decoder = nil
+		<-b.slots
+	}
 }
 
 func (b *decodedRequestBody) Close() error {
@@ -157,8 +171,7 @@ func (b *decodedRequestBody) Close() error {
 		if done != nil {
 			<-done
 		}
-		_ = b.decoder.Close()
-		<-b.slots
+		b.releaseDecoder()
 	})
 	return nil
 }
