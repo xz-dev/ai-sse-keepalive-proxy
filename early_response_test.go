@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -83,7 +85,8 @@ func TestResponsesEarlyRejectionWire(t *testing.T) {
 				t.Fatalf("status=%d", resp.StatusCode)
 			}
 			if truncated {
-				if string(body) != "part" || err != io.ErrUnexpectedEOF {
+				// Aborting with an unfinished upload can reset the downstream TCP connection.
+				if string(body) != "part" || !(errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)) {
 					t.Fatalf("body=%q err=%v", body, err)
 				}
 			} else if len(body) != 0 || err != nil {
