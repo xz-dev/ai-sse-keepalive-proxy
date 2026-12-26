@@ -154,6 +154,47 @@ func TestWSUpstreamRejectionPreserved(t *testing.T) {
 }
 
 // WS-03: negotiated subprotocol is forwarded to the client.
+func TestWSUpgradeResponseHeaders(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Responses-Retention", "v1; grace=300")
+		w.Header().Add("Set-Cookie", "a=1")
+		w.Header().Add("Set-Cookie", "b=2")
+		w.Header().Set("X-Trace", "trace")
+		w.Header().Set("Keep-Alive", "timeout=5")
+		c, err := websocket.Accept(w, r, nil)
+		if err == nil {
+			defer c.CloseNow()
+			c.Read(r.Context())
+		}
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	front := httptest.NewServer(newProxy(wsProxyCfg(u)))
+	defer front.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, resp, err := websocket.Dial(ctx, "ws"+front.URL[4:]+"/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	h := resp.Header
+	if h.Get("X-Responses-Retention") != "v1; grace=300" || h.Get("X-Trace") != "trace" || h.Get("Keep-Alive") != "" {
+		t.Fatal("unexpected upgrade response headers")
+	}
+	if v := h.Values("Set-Cookie"); len(v) != 2 || v[0] != "a=1" || v[1] != "b=2" {
+		t.Fatal("lost repeated response fields")
+	}
+}
+
+func TestRepeatedConnectionOptions(t *testing.T) {
+	h := http.Header{"Connection": {"Upgrade", "X-Hop, X-Other"}, "X-Hop": {"1"}, "X-Other": {"2"}}
+	removeHopHeaders(h)
+	if len(h) != 0 {
+		t.Fatal("leaked hop-by-hop fields from repeated Connection")
+	}
+}
+
 func TestWSSubprotocolEchoed(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"chat"}})

@@ -109,6 +109,16 @@ func headerTokens(h http.Header, name string) []string {
 	return out
 }
 
+// Each leg negotiates these fields independently.
+func removeWSHandshakeHeaders(header http.Header) {
+	for _, h := range []string{
+		"Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol",
+		"Sec-WebSocket-Extensions", "Sec-WebSocket-Accept",
+	} {
+		header.Del(h)
+	}
+}
+
 type wsSession struct {
 	id            uint64
 	client        *websocket.Conn
@@ -387,12 +397,7 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	upstreamURL.Scheme = "ws"
 	upHeader := r.Header.Clone()
 	removeHopHeaders(upHeader)
-	for _, h := range []string{
-		"Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol",
-		"Sec-WebSocket-Extensions", "Sec-WebSocket-Accept",
-	} {
-		upHeader.Del(h)
-	}
+	removeWSHandshakeHeaders(upHeader)
 	subprotocols := headerTokens(r.Header, "Sec-WebSocket-Protocol")
 
 	// Transparent extension negotiation: offer permessage-deflate on the
@@ -415,7 +420,7 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	dialCtx, dialCancel := context.WithTimeout(r.Context(), p.cfg.wsHandshakeTimeout)
 	defer dialCancel()
 	dial := &wsDialTransport{base: p.wsTransport}
-	upConn, _, err := websocket.Dial(dialCtx, upstreamURL.String(), &websocket.DialOptions{
+	upConn, handshake, err := websocket.Dial(dialCtx, upstreamURL.String(), &websocket.DialOptions{
 		HTTPClient:      &http.Client{Transport: dial},
 		HTTPHeader:      upHeader,
 		Host:            p.cfg.upstream.Host,
@@ -438,6 +443,9 @@ func (p *proxy) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
+	copyHeader(w.Header(), handshake.Header)
+	removeWSHandshakeHeaders(w.Header())
+	w.Header().Del("Content-Length") // A 101 response has no HTTP body.
 	selectedSub := upConn.Subprotocol()
 	// Operator-approved: no proxy-side cap; the backend's own read limit governs.
 	upConn.SetReadLimit(-1)

@@ -1334,10 +1334,8 @@ func joinURL(base, request *url.URL) *url.URL {
 }
 
 func removeHopHeaders(h http.Header) {
-	for _, name := range strings.Split(h.Get("Connection"), ",") {
-		if name = strings.TrimSpace(name); name != "" {
-			h.Del(name)
-		}
+	for _, name := range headerTokens(h, "Connection") {
+		h.Del(name)
 	}
 	for _, name := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
 		h.Del(name)
